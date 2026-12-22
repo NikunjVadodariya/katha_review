@@ -1,6 +1,5 @@
 import hashlib
 import hmac
-import io
 import json
 import os
 import re
@@ -13,9 +12,7 @@ from html.parser import HTMLParser
 from pathlib import Path
 
 from fastapi import FastAPI, Header, HTTPException
-from fastapi.responses import FileResponse, StreamingResponse
-from openpyxl import Workbook
-from openpyxl.styles import Alignment, Font
+from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
 BASE = Path(__file__).parent
@@ -27,6 +24,10 @@ TOTAL_DAYS = 10
 # disk is read-only/temporary. If these env vars are unset we use local katha.db.
 TURSO_URL = os.environ.get("TURSO_DATABASE_URL", "").replace("libsql://", "https://").rstrip("/")
 TURSO_TOKEN = os.environ.get("TURSO_AUTH_TOKEN", "")
+
+# Optional: mirror every review change into a Google Sheet (see google_apps_script.gs).
+SHEET_URL = os.environ.get("SHEET_WEBHOOK_URL", "")
+SHEET_SECRET = os.environ.get("SHEET_SECRET", "")
 
 app = FastAPI(title="Katha Review")
 
@@ -195,6 +196,38 @@ def clean_review(body: ReviewIn) -> str:
     return text
 
 
+def sync_sheet(user_id: int):
+    """Rewrite this person's Google Sheet tab from the DB. Never breaks the request."""
+    if not SHEET_URL:
+        return
+    try:
+        with db() as c:
+            u = c.execute("SELECT name FROM users WHERE id = ?", (user_id,)).fetchone()
+            revs = c.execute(
+                "SELECT day, review_text FROM reviews WHERE user_id = ? ORDER BY day, id",
+                (user_id,),
+            ).fetchall()
+        payload = {
+            "secret": SHEET_SECRET,
+            "sheet": u["name"],
+            "rows": [
+                {"day": f"Day {r['day']}", "name": u["name"], "review": html_to_text(r["review_text"])}
+                for r in revs
+            ],
+        }
+        req = urllib.request.Request(
+            SHEET_URL,
+            data=json.dumps(payload).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=20) as resp:  # follows Apps Script's redirect
+            result = json.load(resp)
+        if not result.get("ok"):
+            print("Sheet sync refused:", result)
+    except Exception as e:  # sheet is a mirror; the review is already saved
+        print("Sheet sync failed:", repr(e))
+
+
 @app.post("/api/login")
 def login(body: LoginIn):
     name = " ".join(body.name.split())
@@ -232,6 +265,7 @@ def add_review(body: ReviewIn, authorization: str | None = Header(None)):
             "INSERT INTO reviews (user_id, day, review_text) VALUES (?, ?, ?)",
             (uid, body.day, text),
         )
+    sync_sheet(uid)
     return {"ok": True}
 
 
@@ -253,6 +287,7 @@ def edit_review(review_id: int, body: ReviewIn, authorization: str | None = Head
             "UPDATE reviews SET day = ?, review_text = ? WHERE id = ?",
             (body.day, text, review_id),
         )
+    sync_sheet(uid)
     return {"ok": True}
 
 
@@ -262,6 +297,7 @@ def delete_review(review_id: int, authorization: str | None = Header(None)):
     with db() as c:
         _check_review(c, review_id, uid)
         c.execute("DELETE FROM reviews WHERE id = ?", (review_id,))
+    sync_sheet(uid)
     return {"ok": True}
 
 
@@ -317,44 +353,6 @@ def html_to_text(html: str) -> str:
     p.feed(html)
     text = "".join(p.out).replace("\xa0", " ")
     return re.sub(r"\n{3,}", "\n\n", text).strip()
-
-
-@app.get("/api/export")
-def export_xlsx():
-    users = users_with_reviews()
-    wb = Workbook()
-    wb.remove(wb.active)
-    used = set()
-    for u in users:
-        base = re.sub(r"[\[\]:*?/\\]", "_", u["name"])[:31] or "User"
-        title, n = base, 2
-        while title.lower() in used:
-            suffix = f" ({n})"
-            title, n = base[: 31 - len(suffix)] + suffix, n + 1
-        used.add(title.lower())
-        ws = wb.create_sheet(title)
-        ws.append(["Day", "Name", "Review"])
-        for cell in ws[1]:
-            cell.font = Font(bold=True)
-        for r in u["reviews"]:
-            ws.append([f"Day {r['day']}", u["name"], html_to_text(r["review_text"])])
-        for row in ws.iter_rows(min_row=2):
-            row[2].alignment = Alignment(wrap_text=True, vertical="top")
-            row[0].alignment = row[1].alignment = Alignment(vertical="top")
-        ws.column_dimensions["A"].width = 10
-        ws.column_dimensions["B"].width = 22
-        ws.column_dimensions["C"].width = 90
-        ws.freeze_panes = "A2"
-    if not wb.sheetnames:
-        wb.create_sheet("No data").append(["Day", "Name", "Review"])
-    buf = io.BytesIO()
-    wb.save(buf)
-    buf.seek(0)
-    return StreamingResponse(
-        buf,
-        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        headers={"Content-Disposition": 'attachment; filename="katha_reviews.xlsx"'},
-    )
 
 
 @app.get("/")

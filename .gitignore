@@ -1,0 +1,4 @@
+.venv/
+katha.db
+__pycache__/
+.secret
