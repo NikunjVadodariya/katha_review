@@ -1,12 +1,21 @@
 import hashlib
 import hmac
+import io
+import json
+import os
+import re
 import secrets
 import sqlite3
+import urllib.error
+import urllib.request
 from contextlib import contextmanager
+from html.parser import HTMLParser
 from pathlib import Path
 
 from fastapi import FastAPI, Header, HTTPException
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
+from openpyxl import Workbook
+from openpyxl.styles import Alignment, Font
 from pydantic import BaseModel
 
 BASE = Path(__file__).parent
@@ -14,42 +23,131 @@ DB_PATH = BASE / "katha.db"
 SECRET_PATH = BASE / ".secret"
 TOTAL_DAYS = 10
 
+# Persistent hosted DB (Turso = SQLite in the cloud). Needed on Vercel, where the
+# disk is read-only/temporary. If these env vars are unset we use local katha.db.
+TURSO_URL = os.environ.get("TURSO_DATABASE_URL", "").replace("libsql://", "https://").rstrip("/")
+TURSO_TOKEN = os.environ.get("TURSO_AUTH_TOKEN", "")
+
 app = FastAPI(title="Katha Review")
 
-if not SECRET_PATH.exists():
-    SECRET_PATH.write_text(secrets.token_hex(32))
-SECRET = SECRET_PATH.read_text().strip().encode()
+
+def _load_secret() -> bytes:
+    env = os.environ.get("TOKEN_SECRET") or (TURSO_TOKEN if TURSO_URL else "")
+    if env:
+        return env.encode()
+    if not SECRET_PATH.exists():
+        SECRET_PATH.write_text(secrets.token_hex(32))
+    return SECRET_PATH.read_text().strip().encode()
+
+
+SECRET = _load_secret()
+
+
+class Result:
+    def __init__(self, rows=(), lastrowid=None):
+        self.rows, self.lastrowid = list(rows), lastrowid
+
+    def fetchone(self):
+        return self.rows[0] if self.rows else None
+
+    def fetchall(self):
+        return self.rows
+
+    def __iter__(self):
+        return iter(self.rows)
+
+
+def _arg(v):
+    if v is None:
+        return {"type": "null"}
+    if isinstance(v, int):
+        return {"type": "integer", "value": str(v)}
+    return {"type": "text", "value": str(v)}
+
+
+def _val(cell):
+    t = cell.get("type")
+    if t == "null":
+        return None
+    if t == "integer":
+        return int(cell["value"])
+    if t == "float":
+        return float(cell["value"])
+    return cell.get("value")
+
+
+class RemoteConn:
+    """Tiny Turso/libSQL client over its HTTP API (no extra dependencies)."""
+
+    def execute(self, sql, params=()):
+        payload = {
+            "requests": [
+                {"type": "execute", "stmt": {"sql": sql, "args": [_arg(p) for p in params]}},
+                {"type": "close"},
+            ]
+        }
+        req = urllib.request.Request(
+            TURSO_URL + "/v2/pipeline",
+            data=json.dumps(payload).encode(),
+            headers={"Authorization": f"Bearer {TURSO_TOKEN}", "Content-Type": "application/json"},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                out = json.load(resp)
+        except urllib.error.HTTPError as e:
+            raise RuntimeError(f"Turso HTTP {e.code}: {e.read()[:300]!r}")
+        first = out["results"][0]
+        if first["type"] == "error":
+            raise RuntimeError(first["error"]["message"])
+        res = first["response"]["result"]
+        names = [c["name"] for c in res["cols"]]
+        rows = [{n: _val(c) for n, c in zip(names, row)} for row in res["rows"]]
+        last = res.get("last_insert_rowid")
+        return Result(rows, int(last) if last is not None else None)
+
+
+class LocalConn:
+    def __init__(self, conn):
+        self.conn = conn
+
+    def execute(self, sql, params=()):
+        cur = self.conn.execute(sql, params)
+        return Result(cur.fetchall(), cur.lastrowid)
 
 
 @contextmanager
 def db():
+    if TURSO_URL:
+        yield RemoteConn()
+        return
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
     try:
-        yield conn
+        yield LocalConn(conn)
         conn.commit()
     finally:
         conn.close()
 
 
+SCHEMA = [
+    """CREATE TABLE IF NOT EXISTS users (
+        id   INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT NOT NULL UNIQUE COLLATE NOCASE
+    )""",
+    """CREATE TABLE IF NOT EXISTS reviews (
+        id          INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id     INTEGER NOT NULL REFERENCES users(id),
+        day         INTEGER NOT NULL CHECK (day BETWEEN 1 AND 10),
+        review_text TEXT NOT NULL,
+        created_at  TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    )""",
+]
+
 with db() as c:
-    c.executescript(
-        """
-        CREATE TABLE IF NOT EXISTS users (
-            id   INTEGER PRIMARY KEY AUTOINCREMENT,
-            name TEXT NOT NULL UNIQUE COLLATE NOCASE
-        );
-        CREATE TABLE IF NOT EXISTS reviews (
-            id          INTEGER PRIMARY KEY AUTOINCREMENT,
-            user_id     INTEGER NOT NULL REFERENCES users(id),
-            day         INTEGER NOT NULL CHECK (day BETWEEN 1 AND 10),
-            review_text TEXT NOT NULL,
-            created_at  TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-        );
-        """
-    )
-    cols = {r["name"] for r in c.execute("PRAGMA table_info(users)")}
+    for stmt in SCHEMA:
+        c.execute(stmt)
+    cols = {r["name"] for r in c.execute("PRAGMA table_info(users)").fetchall()}
     if "otp_hash" not in cols:  # migrate older DBs
         c.execute("ALTER TABLE users ADD COLUMN otp_hash TEXT")
 
@@ -178,6 +276,85 @@ def users_with_reviews():
     for r in reviews:
         by_user.setdefault(r["user_id"], []).append(dict(r))
     return [{"id": u["id"], "name": u["name"], "reviews": by_user.get(u["id"], [])} for u in users]
+
+
+class _Text(HTMLParser):
+    """Rich-text HTML -> readable plain text (keeps lists and line breaks)."""
+
+    BLOCKS = {"p", "div", "h1", "h2", "h3", "blockquote", "ol", "ul", "li"}
+
+    def __init__(self):
+        super().__init__()
+        self.out, self.lists = [], []
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "br":
+            self.out.append("\n")
+        elif tag in ("ol", "ul"):
+            self.lists.append([tag, 0])
+        elif tag == "li":
+            self.out.append("\n")
+            if self.lists and self.lists[-1][0] == "ol":
+                self.lists[-1][1] += 1
+                self.out.append(f"{self.lists[-1][1]}. ")
+            else:
+                self.out.append("• ")
+        elif tag in self.BLOCKS:
+            self.out.append("\n")
+
+    def handle_endtag(self, tag):
+        if tag in ("ol", "ul") and self.lists:
+            self.lists.pop()
+        if tag in self.BLOCKS and tag != "li":
+            self.out.append("\n")
+
+    def handle_data(self, data):
+        self.out.append(data)
+
+
+def html_to_text(html: str) -> str:
+    p = _Text()
+    p.feed(html)
+    text = "".join(p.out).replace("\xa0", " ")
+    return re.sub(r"\n{3,}", "\n\n", text).strip()
+
+
+@app.get("/api/export")
+def export_xlsx():
+    users = users_with_reviews()
+    wb = Workbook()
+    wb.remove(wb.active)
+    used = set()
+    for u in users:
+        base = re.sub(r"[\[\]:*?/\\]", "_", u["name"])[:31] or "User"
+        title, n = base, 2
+        while title.lower() in used:
+            suffix = f" ({n})"
+            title, n = base[: 31 - len(suffix)] + suffix, n + 1
+        used.add(title.lower())
+        ws = wb.create_sheet(title)
+        ws.append(["Day", "Name", "Review"])
+        for cell in ws[1]:
+            cell.font = Font(bold=True)
+        for r in u["reviews"]:
+            ws.append([f"Day {r['day']}", u["name"], html_to_text(r["review_text"])])
+        for row in ws.iter_rows(min_row=2):
+            row[2].alignment = Alignment(wrap_text=True, vertical="top")
+            row[0].alignment = row[1].alignment = Alignment(vertical="top")
+        ws.column_dimensions["A"].width = 10
+        ws.column_dimensions["B"].width = 22
+        ws.column_dimensions["C"].width = 90
+        ws.freeze_panes = "A2"
+    if not wb.sheetnames:
+        wb.create_sheet("No data").append(["Day", "Name", "Review"])
+    buf = io.BytesIO()
+    wb.save(buf)
+    buf.seek(0)
+    return StreamingResponse(
+        buf,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": 'attachment; filename="katha_reviews.xlsx"'},
+    )
 
 
 @app.get("/")

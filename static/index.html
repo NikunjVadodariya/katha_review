@@ -164,7 +164,7 @@ function ListPage({ user, onLogout }) {
     <div className="wrap">
       <div className="row" style={{justifyContent:"space-between"}}>
         <div><h1>🙏 Katha Review</h1><div className="sub">Logged in as <b>{user.name}</b></div></div>
-        <button className="link" onClick={onLogout}>Change name</button>
+        <span><a href="/api/export" download>⬇ Export to Excel</a> &nbsp;·&nbsp; <button className="link" onClick={onLogout}>Change name</button></span>
       </div>
       <Editor onSubmit={save} editing={editing} onCancel={() => setEditing(null)} />
       <h2>All reviews</h2>
